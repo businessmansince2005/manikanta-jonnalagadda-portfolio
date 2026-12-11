@@ -1,98 +1,53 @@
 #!/usr/bin/env python3
-"""Verify live portfolio deployment at https://businessmansince2005.github.io/manikanta-jonnalagadda-portfolio/"""
+"""Check the portfolio currently published on GitHub Pages or the local edit."""
+from __future__ import annotations
 
+import argparse
 import asyncio
+from pathlib import Path
 from playwright.async_api import async_playwright
 
+LIVE = "https://businessmansince2005.github.io/manikanta-jonnalagadda-portfolio/"
+PROJECTS = {
+    "CEWSIS PRO 2.0": "https://businessmansince2005.github.io/CEWSIS-PRO-2.0/",
+    "SentinelScore": "https://businessmansince2005.github.io/sentinelscore/",
+    "CiteVault": "https://businessmansince2005.github.io/citevault/",
+    "AegisGate": "https://businessmansince2005.github.io/aegisgate/",
+    "OrderFlow-Atlas": "https://businessmansince2005.github.io/orderflow-atlas/",
+}
 
-async def main():
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context()
-        page = await context.new_page()
-
-        page_errors = []
-        console_errors = []
-
-        page.on("pageerror", lambda err: page_errors.append(str(err)))
-        page.on("console", lambda msg: (
-            console_errors.append(f"[{msg.type}] {msg.text}")
-            if msg.type == "error" else None
-        ))
-
-        url = "https://businessmansince2005.github.io/manikanta-jonnalagadda-portfolio/"
-        print(f"Navigating to {url}...")
-        await page.goto(url, wait_until="domcontentloaded")
-        await page.wait_for_timeout(3000)
-
-        page_text = await page.text_content("body")
-        html = await page.content()
-
-        print(f"\n{'='*70}")
-        print("LIVE PORTFOLIO VERIFICATION")
-        print(f"{'='*70}")
-
-        checks = {}
-
-        # 1. Hero section
-        checks["Hero title"] = "AI & ML Systems Engineer" in page_text
-        checks["Hero tagline"] = "Building low-latency LLM serving pipelines" in page_text
-        checks["No generic filler"] = "student filler" not in page_text.lower() or "not generic student filler" in page_text
-
-        # 2. Metrics strip
-        checks["60.75 tok/s"] = "60.75 tok/s" in page_text
-        checks["374.9 ms"] = "374.9 ms" in page_text
-        checks["<150 ms"] = "<150 ms" in page_text or "150 ms" in page_text
-        checks["0 Public Inbound Ports"] = "Public Inbound Ports" in page_text or "0" in page_text
-
-        # 3. Project cards
-        checks["llm-inference-bench card"] = "llm-inference-bench" in page_text
-        checks["OrderFlow Live card"] = "OrderFlow Live" in page_text
-        checks["CEWSIS PRO 2.0 card"] = "CEWSIS PRO 2.0" in page_text
-        checks["Autonomous RAG card"] = "Autonomous RAG Agent" in page_text or "Autonomous RAG" in page_text
-
-        # 4. Resume/contact
-        checks["CGPA 7.1/10"] = "7.1/10" in page_text
-        checks["Parul University"] = "Parul University" in page_text
-        checks["Expected July 2027"] = "Expected July 2027" in page_text
-
-        # 5. Links
-        checks["LinkedIn link"] = "linkedin.com/in/manikanta-jonnalagadda-4a7a302b9" in html
-        checks["GitHub link"] = "github.com/businessmansince2005" in html
-        checks["llm-inference-bench live"] = "businessmansince2005.github.io/llm-inference-bench" in html
-        checks["orderflow-live live"] = "businessmansince2005.github.io/orderflow-live" in html
-        checks["CEWSIS live"] = "cewsispro20.vercel.app" in html
-
-        # 6. Charts/canvases
-        canvas_count = await page.locator("canvas").count()
-        checks["Canvas charts"] = canvas_count >= 0  # Just informational
-
-        # Print results
-        all_pass = True
-        for k, v in checks.items():
-            status = "OK" if v else "FAIL"
-            if not v:
-                all_pass = False
-            print(f"  [{status}] {k}")
-
-        print(f"\nPage errors: {len(page_errors)}")
-        for err in page_errors:
-            print(f"  PAGE ERROR: {err}")
-            all_pass = False
-
-        print(f"Console errors: {len(console_errors)}")
-        for err in console_errors:
-            print(f"  CONSOLE ERROR: {err}")
-            all_pass = False
-
-        print(f"\n{'='*70}")
-        if all_pass and len(page_errors) == 0 and len(console_errors) == 0:
-            print("LIVE VERIFICATION PASSED")
-        else:
-            print("LIVE VERIFICATION FAILED")
-        print(f"{'='*70}")
-
+async def main(local: bool) -> int:
+    errors = []
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page(viewport={"width": 390, "height": 844})
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        url = Path(__file__).resolve().parents[1].joinpath("index.html").as_uri() if local else LIVE
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(350)
+        links = await page.locator("a[href]").evaluate_all("nodes => nodes.map(node => node.href)")
+        headings = await page.locator(".project h3").all_text_contents()
+        checks = {"page loaded": response is not None and response.status < 400,
+                  "mobile has no horizontal overflow": not await page.evaluate(
+                      "document.documentElement.scrollWidth > document.documentElement.clientWidth"),
+                  "no script errors": not errors,
+                  "all five featured consoles listed": all(name in headings for name in PROJECTS),
+                  "correct CEWSIS deployment linked": PROJECTS["CEWSIS PRO 2.0"] in links}
+        async def check_page(name: str, project_url: str):
+            try:
+                result = await page.request.get(project_url, timeout=15000)
+                return name, result.status == 200 and "text/html" in result.headers.get("content-type", "")
+            except Exception:
+                return name, False
+        for name, works in await asyncio.gather(*(check_page(name, project_url) for name, project_url in PROJECTS.items())):
+            checks[f"{name} deployment returns HTML 200"] = works
+        for name, passed in checks.items():
+            print(f"{'PASS' if passed else 'FAIL'} {name}")
         await browser.close()
+        return 0 if all(checks.values()) else 1
 
-
-asyncio.run(main())
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--local", action="store_true")
+    args = parser.parse_args()
+    raise SystemExit(asyncio.run(main(args.local)))
